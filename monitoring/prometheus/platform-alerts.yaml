@@ -1,0 +1,126 @@
+---
+# Prometheus Alerting Rules — Platform Engineering SLOs
+# Demonstrates: SLO-based alerting, error budget tracking, platform reliability
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: platform-slo-alerts
+  namespace: monitoring
+  labels:
+    prometheus: platform
+    role: alert-rules
+spec:
+  groups:
+    - name: platform.slo.availability
+      interval: 30s
+      rules:
+        # SLO: 99.9% availability (error budget = 0.1% = 43.8 min/month)
+        - alert: PlatformHighErrorRate
+          expr: |
+            (
+              sum(rate(http_requests_total{namespace=~"platform-.*",status=~"5.."}[5m]))
+              /
+              sum(rate(http_requests_total{namespace=~"platform-.*"}[5m]))
+            ) > 0.001
+          for: 2m
+          labels:
+            severity: warning
+            team: platform
+            slo: availability
+          annotations:
+            summary: "Platform error rate exceeds SLO (>0.1%)"
+            description: "Current error rate: {{ $value | humanizePercentage }}. SLO: 99.9% availability."
+            runbook: "https://runbooks.monzo.internal/platform/high-error-rate"
+
+        - alert: PlatformSLOBudgetBurning
+          expr: |
+            (
+              1 - (
+                sum(rate(http_requests_total{namespace=~"platform-.*",status!~"5.."}[1h]))
+                /
+                sum(rate(http_requests_total{namespace=~"platform-.*"}[1h]))
+              )
+            ) > (1 - 0.999) * 14.4
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+            slo: availability
+          annotations:
+            summary: "Platform SLO error budget burning too fast"
+            description: "Error budget is being consumed 14.4x faster than allowed. Immediate action required."
+
+    - name: platform.slo.latency
+      rules:
+        # SLO: 95% of requests < 500ms
+        - alert: PlatformHighLatency
+          expr: |
+            histogram_quantile(0.95,
+              sum(rate(http_request_duration_seconds_bucket{namespace=~"platform-.*"}[5m]))
+              by (le, service)
+            ) > 0.5
+          for: 3m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Platform p95 latency exceeds 500ms SLO"
+            description: "Service {{ $labels.service }} p95 latency: {{ $value | humanizeDuration }}"
+
+    - name: platform.kubernetes.cluster
+      rules:
+        - alert: KarpenterNodeProvisioningFailed
+          expr: |
+            increase(karpenter_nodes_terminator_termination_current_terminations_total[10m]) > 5
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Karpenter node provisioning failures detected"
+            description: "{{ $value }} node termination events in the last 10 minutes"
+
+        - alert: ClusterCapacityLow
+          expr: |
+            (
+              sum(kube_node_status_allocatable{resource="cpu"}) -
+              sum(kube_pod_container_resource_requests{resource="cpu"})
+            ) / sum(kube_node_status_allocatable{resource="cpu"}) < 0.1
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Cluster CPU capacity < 10% free"
+            description: "Only {{ $value | humanizePercentage }} CPU headroom remaining. Karpenter should provision more nodes."
+
+        - alert: PodOOMKilled
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace=~"platform-.*"}[10m]) > 3
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Pod restart loop detected in platform namespace"
+            description: "Pod {{ $labels.pod }} in {{ $labels.namespace }} has restarted {{ $value }} times"
+
+    - name: platform.envoy.proxy
+      rules:
+        - alert: EnvoyCircuitBreakerOpen
+          expr: |
+            envoy_cluster_circuit_breakers_default_cx_open{cluster_name=~"platform.*"} > 0
+          for: 1m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Envoy circuit breaker open for {{ $labels.cluster_name }}"
+            description: "Circuit breaker triggered — upstream service unhealthy. Check {{ $labels.cluster_name }}."
+
+        - alert: EnvoyUpstreamHighRetryRate
+          expr: |
+            rate(envoy_cluster_upstream_rq_retry{cluster_name=~"platform.*"}[5m]) > 0.05
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "High Envoy retry rate for {{ $labels.cluster_name }}"

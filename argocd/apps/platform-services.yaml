@@ -1,0 +1,113 @@
+---
+# ArgoCD ApplicationSet — GitOps deployment for platform microservices
+# Demonstrates: self-healing sync, drift detection, multi-environment Helm deployments
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-services
+  namespace: argocd
+spec:
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: https://github.com/saikirangvariganti/monzo-platform-engineering
+              revision: HEAD
+              directories:
+                - path: helm/services/*
+          - list:
+              elements:
+                - env: staging
+                  cluster: https://kubernetes.default.svc
+                  namespace: platform-staging
+                - env: production
+                  cluster: https://production-cluster.monzo.internal
+                  namespace: platform-production
+
+  template:
+    metadata:
+      name: "{{path.basename}}-{{env}}"
+      annotations:
+        notifications.argoproj.io/subscribe.on-sync-failed.slack: platform-alerts
+        notifications.argoproj.io/subscribe.on-health-degraded.slack: platform-alerts
+    spec:
+      project: platform
+
+      source:
+        repoURL: https://github.com/saikirangvariganti/monzo-platform-engineering
+        targetRevision: HEAD
+        path: "helm/services/{{path.basename}}"
+        helm:
+          releaseName: "{{path.basename}}-{{env}}"
+          valueFiles:
+            - values.yaml
+            - "values-{{env}}.yaml"
+
+      destination:
+        server: "{{cluster}}"
+        namespace: "{{namespace}}"
+
+      syncPolicy:
+        automated:
+          prune: true        # Remove orphaned resources
+          selfHeal: true     # Auto-reconcile drift
+          allowEmpty: false  # Never sync to empty state
+        syncOptions:
+          - CreateNamespace=true
+          - PrunePropagationPolicy=foreground
+          - RespectIgnoreDifferences=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 3m
+
+      # Ignore differences in autoscaling fields (set by HPA)
+      ignoreDifferences:
+        - group: apps
+          kind: Deployment
+          jsonPointers:
+            - /spec/replicas
+        - group: autoscaling
+          kind: HorizontalPodAutoscaler
+          jqPathExpressions:
+            - .spec.metrics[] | select(.type == "ContainerResource")
+
+---
+# ArgoCD Project for platform team
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  description: Monzo Platform Engineering workloads
+
+  sourceRepos:
+    - https://github.com/saikirangvariganti/monzo-platform-engineering
+
+  destinations:
+    - namespace: platform-*
+      server: "*"
+    - namespace: monitoring
+      server: "*"
+
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+
+  roles:
+    - name: platform-admin
+      policies:
+        - p, proj:platform:platform-admin, applications, *, platform/*, allow
+      groups:
+        - platform-engineers

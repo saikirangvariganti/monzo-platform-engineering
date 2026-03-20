@@ -1,0 +1,12 @@
+# Platform CLI runtime dependencies
+# (Standard library only — no additional packages required for platform_cli.py)
+
+# Testing
+pytest>=7.4.0
+pytest-cov>=4.1.0
+
+# YAML linting (optional, for CI)
+yamllint>=1.32.0
+
+# Terraform validation (optional, for CI)
+# checkov>=3.0.0
